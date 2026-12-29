@@ -4,8 +4,8 @@ import os
 import zipfile
 
 root = Path(__file__).resolve().parent.parent
-out = root / '交付' / 'X媒体下载-0.1.5-源码.zip'
-skip_dirs = {'_devtools', '.gradle', '.kotlin', 'build', '签名密钥', '交付', '验证', '.git', '__pycache__'}
+out = root / '交付' / 'X媒体下载-0.1.7-源码.zip'
+skip_dirs = {'_devtools', '.gradle', '.kotlin', 'build', '签名密钥', '交付', '安装包', '源码归档', '验证', '.git', '__pycache__'}
 skip_files = {'local.properties'}
 paths = []
 for current, dirs, files in os.walk(root):

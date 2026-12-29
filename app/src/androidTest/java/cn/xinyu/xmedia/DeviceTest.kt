@@ -59,6 +59,13 @@ class DeviceTest {
                     if (observed == link) break
                 }
                 assertEquals("foreground should read the new post", link, observed)
+                scenario.onActivity { activity ->
+                    assertEquals(link, activity.confirmation)
+                    assertFalse("reading the clipboard must not start a download", DownloadState.state.value.running)
+                    activity.dismissConfirmation()
+                    assertNull(activity.confirmation)
+                    assertFalse("cancel must not start a download", DownloadState.state.value.running)
+                }
             }
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 Thread.sleep(1000)
@@ -88,6 +95,7 @@ class DeviceTest {
                     if (observed == nextLink) break
                 }
                 assertEquals("returning to a running app should recognize a newly copied post", nextLink, observed)
+                scenario.onActivity { assertEquals("https://x.com/example/status/987654321", it.confirmation) }
             }
         } finally { clipboard.clearPrimaryClip(); prefs.edit().clear().commit() }
     }
@@ -97,7 +105,7 @@ class DeviceTest {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             lateinit var activity: MainActivity
             scenario.onActivity { activity = it }
-            val captured = WebTweetCapture.captureInternal(activity, "123", fixture)
+            val captured = WebTweetCapture.captureInternal(activity.applicationContext, "123", fixture)
             assertFalse("unrelated posts should not cross the bridge", captured.contains("unrelated-private-text"))
             assertEquals("one", PostParser.parse(captured, "123").items.single().id)
         }

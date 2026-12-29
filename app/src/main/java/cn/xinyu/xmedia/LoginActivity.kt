@@ -1,6 +1,7 @@
 package cn.xinyu.xmedia
 
-import android.app.Activity
+import androidx.activity.ComponentActivity
+import androidx.activity.addCallback
 import android.os.Bundle
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -16,10 +17,10 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import cn.xinyu.xmedia.core.XSession
-import java.net.URI
 
-class LoginActivity : Activity() {
+class LoginActivity : ComponentActivity() {
     private lateinit var browser: WebView
+    private var rendererGone = false
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.WHITE) }
@@ -37,6 +38,14 @@ class LoginActivity : Activity() {
             settings.allowFileAccess = false
             settings.allowContentAccess = false
             webViewClient = object : WebViewClient() {
+                override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                    rendererGone = true
+                    (view.parent as? ViewGroup)?.removeView(view)
+                    view.destroy()
+                    android.widget.Toast.makeText(this@LoginActivity, "登录页面已中断，请重新打开。", android.widget.Toast.LENGTH_LONG).show()
+                    finish()
+                    return true
+                }
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                     val uri = request.url
                     if (uri.scheme != "https") return true
@@ -63,10 +72,17 @@ class LoginActivity : Activity() {
         column.addView(browser, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         column.addView(done, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 56.dp()).apply { setMargins(16.dp(), 8.dp(), 16.dp(), 8.dp()) })
         setContentView(column)
+        onBackPressedDispatcher.addCallback(this) {
+            if (!rendererGone && browser.canGoBack()) browser.goBack() else finish()
+        }
         browser.loadUrl("https://x.com/i/flow/login")
     }
-    override fun onDestroy() { browser.destroy(); super.onDestroy() }
+    override fun onDestroy() {
+        if (!rendererGone) {
+            (browser.parent as? ViewGroup)?.removeView(browser)
+            browser.destroy()
+        }
+        super.onDestroy()
+    }
     private fun Int.dp() = (this * resources.displayMetrics.density).toInt()
-    @Deprecated("Deprecated in Android")
-    override fun onBackPressed() { if (browser.canGoBack()) browser.goBack() else super.onBackPressed() }
 }

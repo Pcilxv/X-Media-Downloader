@@ -54,7 +54,7 @@ data class ResolvedPost(val postId: String, val canonicalUrl: String, val items:
 
 object PostLinks {
     private val urlPattern = Regex("https?://[^\\s<>\\\"']+", RegexOption.IGNORE_CASE)
-    private val statusPattern = Regex("/(?:i/web/|i/)?(?:[A-Za-z0-9_]+/)?status(?:es)?/(\\d+)(?:/|$)")
+    private val statusPattern = Regex("^/(?:i/web/|[A-Za-z0-9_]+/)?status(?:es)?/(\\d{1,25})(?:/|$)")
     fun extract(text: String): String {
         val found = urlPattern.find(text)?.value?.trimEnd('.', ',', ')', '）', ']', '。')
             ?: throw IllegalArgumentException("未找到帖子链接，请分享或粘贴 X 帖子链接。")
@@ -69,6 +69,19 @@ object PostLinks {
         require(!uri.host.equals("t.co", true)) { "短链接尚未解析。" }
         return statusPattern.find(uri.path)?.groupValues?.get(1)
             ?: throw IllegalArgumentException("请分享具体帖子的链接，而不是用户主页。")
+    }
+    /** Only send the post's own path, never share-tracking parameters or the clipboard text. */
+    fun postUrl(text: String): String {
+        val url = clipboardPost(text) ?: extract(text)
+        val uri = URI(url)
+        if (uri.host.equals("t.co", true)) {
+            require(uri.path.matches(Regex("/[A-Za-z0-9]{1,64}"))) { "短链接格式无效。" }
+            return "https://t.co${uri.path}"
+        }
+        val id = postId(url)
+        val name = uri.path.removePrefix("/").substringBefore('/')
+        val path = if (name.equals("i", true) || name in setOf("status", "statuses")) "i/web" else name
+        return "https://x.com/$path/status/$id"
     }
     /** Find a concrete X post in clipboard text without following unrelated short links. */
     fun clipboardPost(text: String): String? = urlPattern.findAll(text).map { match ->

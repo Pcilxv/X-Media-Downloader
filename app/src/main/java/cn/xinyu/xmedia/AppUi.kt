@@ -21,6 +21,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -44,6 +45,7 @@ import cn.xinyu.xmedia.core.MediaKind
 import cn.xinyu.xmedia.core.ResolvedPost
 import cn.xinyu.xmedia.data.HistoryEntry
 import cn.xinyu.xmedia.download.DownloadState
+import cn.xinyu.xmedia.download.TaskState
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -66,10 +68,15 @@ private val Light = lightColorScheme(primary = Blue, background = Color.White, s
     MaterialTheme(colorScheme = if (dark) Dark else Light) {
         val history by app.history.entries.collectAsState()
         val task by DownloadState.state.collectAsState()
+        val selections by DownloadState.selections.collectAsState()
+        val selection = selections.firstOrNull()
         var page by remember { mutableIntStateOf(0) }
         var preview by remember { mutableStateOf<HistoryEntry?>(null) }
         LaunchedEffect(activity.showDownloadPageRequest) {
             if (activity.showDownloadPageRequest > 0) { page = 0; preview = null }
+        }
+        LaunchedEffect(selection) {
+            if (selection != null) { preview = null; page = 0 }
         }
         Scaffold(containerColor = MaterialTheme.colorScheme.background, topBar = {
             Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 22.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -87,11 +94,16 @@ private val Light = lightColorScheme(primary = Blue, background = Color.White, s
             }
         }) { padding ->
             Box(Modifier.padding(padding).fillMaxSize()) {
-                if (page == 0) Home(activity, history, task.message, task.running, task.percent, task.error, onAll = { page = 1 }, onOpen = { preview = it })
+                if (page == 0) Home(activity, history, task, onAll = { page = 1 }, onOpen = { preview = it })
                 else History(history, onOpen = { preview = it })
             }
         }
-        activity.selection?.let { SelectionDialog(it, activity::dismissSelection, activity::queue) }
+        val confirmation = activity.confirmation
+        if (confirmation != null) {
+            ConfirmDownload(confirmation, task.running, activity::confirmDownload, activity::dismissConfirmation)
+        } else if (selection != null && !activity.accountStatusVisible) {
+            SelectionDialog(selection.post, { activity.dismissSelection(selection) }, { activity.queue(selection, it) })
+        }
         if (activity.accountStatusVisible) AlertDialog(
             onDismissRequest = activity::dismissAccountStatus,
             title = { Text("登录信息已保存") },
@@ -104,24 +116,93 @@ private val Light = lightColorScheme(primary = Blue, background = Color.White, s
     }
 }
 
-@Composable private fun Home(activity: MainActivity, history: List<HistoryEntry>, task: String, running: Boolean,
-                            percent: Int?, taskError: Boolean, onAll: () -> Unit, onOpen: (HistoryEntry) -> Unit) {
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp)) {
+@Composable private fun ConfirmDownload(link: String, busy: Boolean, onDownload: () -> Unit, onDismiss: () -> Unit) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surface) {
+            Column(Modifier.fillMaxWidth().padding(22.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.ContentPaste, null, tint = Blue, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text("发现 X 帖子", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.height(16.dp))
+                Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+                    Text(link.removePrefix("https://"), Modifier.fillMaxWidth().padding(13.dp),
+                        style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                }
+                Spacer(Modifier.height(12.dp))
+                Text(if (busy) "确认后加入队列，可切回 X 继续浏览。" else "确认后可切回 X。若有多个媒体，再由你选择。",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(20.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f).height(48.dp)) { Text("取消") }
+                    Button(onClick = onDownload, modifier = Modifier.weight(1.2f).height(48.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Blue, contentColor = Color.White)) {
+                        Icon(Icons.Default.Download, null, modifier = Modifier.size(19.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("下载", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable private fun DownloadProgress(activity: MainActivity, task: TaskState) {
+    Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(task.message, color = if (task.error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f), fontWeight = FontWeight.Medium)
+                if (task.running) TextButton(onClick = activity::cancelDownload) { Text("取消") }
+                else if (task.link != null && (task.error || task.needsLogin)) {
+                    TextButton(onClick = {
+                        if (task.needsLogin) activity.loginAndResume(task.link) else activity.resolve(task.link)
+                    }) { Text(if (task.needsLogin) "登录" else "重试") }
+                }
+            }
+            if (task.running) {
+                Spacer(Modifier.height(6.dp))
+                if (task.percent == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+                else LinearProgressIndicator(progress = { task.percent / 100f }, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(9.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (task.queued > 0) "另有 ${task.queued} 项排队中" else "可切回 X，下载会继续",
+                        Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    task.percent?.let { Text("$it%", fontWeight = FontWeight.Bold, color = Blue) }
+                }
+            }
+            if (task.uncertain) Text("最高画质未确认 · 使用可读取的最佳版本", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
+        }
+    }
+}
+
+@Composable private fun Home(activity: MainActivity, history: List<HistoryEntry>, task: TaskState,
+                            onAll: () -> Unit, onOpen: (HistoryEntry) -> Unit) {
+    val scroll = rememberScrollState()
+    LaunchedEffect(activity.showDownloadPageRequest) { if (activity.showDownloadPageRequest > 0) scroll.scrollTo(0) }
+    Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(horizontal = 24.dp)) {
         Spacer(Modifier.height(26.dp))
         Text("留住喜欢的内容", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(7.dp))
-        Text("从 X 分享帖子，或粘贴链接开始", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.height(30.dp))
+        Text("复制帖子链接后打开应用，或从 X 分享", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (task.message.isNotBlank()) {
+            Spacer(Modifier.height(18.dp))
+            DownloadProgress(activity, task)
+        }
+        Spacer(Modifier.height(22.dp))
         OutlinedTextField(value = activity.input, onValueChange = activity::updateInput, modifier = Modifier.fillMaxWidth(),
             placeholder = { Text("粘贴 X 帖子链接") }, singleLine = false, maxLines = 3,
             shape = RoundedCornerShape(14.dp), colors = OutlinedTextFieldDefaults.colors(
                 focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant, unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
                 unfocusedBorderColor = Color.Transparent))
         Spacer(Modifier.height(12.dp))
-        Button(onClick = { activity.resolve() }, enabled = !activity.loading, modifier = Modifier.fillMaxWidth().height(54.dp),
+        Button(onClick = { activity.resolve() }, enabled = activity.input.isNotBlank() && !(task.running && task.link == activity.input), modifier = Modifier.fillMaxWidth().height(54.dp),
             shape = CircleShape, colors = ButtonDefaults.buttonColors(containerColor = Blue, contentColor = Color.White)) {
-            if (activity.loading) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
-            else { Text("开始下载", fontWeight = FontWeight.Bold); Spacer(Modifier.width(8.dp)); Icon(Icons.Default.Download, null) }
+            Text(if (task.running && task.link == activity.input) "下载中" else if (task.running) "加入队列" else "开始下载", fontWeight = FontWeight.Bold)
+            Spacer(Modifier.width(8.dp))
+            Icon(Icons.Default.Download, null)
         }
         if (activity.message.isNotBlank()) { Spacer(Modifier.height(12.dp)); Text(activity.message, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         Spacer(Modifier.height(28.dp))
@@ -130,20 +211,6 @@ private val Light = lightColorScheme(primary = Blue, background = Color.White, s
                 Icon(Icons.Default.Share, null, tint = Blue); Spacer(Modifier.width(15.dp))
                 Column { Text("从 X 分享更快捷", fontWeight = FontWeight.Bold); Spacer(Modifier.height(3.dp));
                     Text("点击分享 → 分享… → 媒体下载", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
-            }
-        }
-        if (task.isNotBlank()) {
-            Spacer(Modifier.height(14.dp))
-            Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
-                Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(task, color = if (taskError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.weight(1f))
-                        if (running) TextButton(onClick = activity::cancelDownload) { Text("取消") }
-                    }
-                    if (running) { Spacer(Modifier.height(8.dp)); if (percent == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-                        else LinearProgressIndicator(progress = { percent / 100f }, modifier = Modifier.fillMaxWidth()) }
-                }
             }
         }
         Spacer(Modifier.height(36.dp))
@@ -165,6 +232,8 @@ private val Light = lightColorScheme(primary = Blue, background = Color.White, s
 }
 
 @Composable private fun History(history: List<HistoryEntry>, onOpen: (HistoryEntry) -> Unit) {
+    val locale = LocalConfiguration.current.locales[0]
+    val dateFormat = remember(locale) { SimpleDateFormat("yyyy-MM-dd HH:mm", locale) }
     var filter by remember { mutableIntStateOf(0) }
     val filtered = when (filter) { 1 -> history.filter { it.kind != MediaKind.VIDEO }; 2 -> history.filter { it.kind == MediaKind.VIDEO }; else -> history }
     Column(Modifier.fillMaxSize().padding(horizontal = 24.dp)) {
@@ -193,7 +262,7 @@ private val Light = lightColorScheme(primary = Blue, background = Color.White, s
                     }
                     Spacer(Modifier.height(8.dp))
                     Text(entry.title.ifBlank { "X 媒体" }, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold)
-                    Text(SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(entry.timestamp)), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                    Text(dateFormat.format(Date(entry.timestamp)), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                 }
             }
         }

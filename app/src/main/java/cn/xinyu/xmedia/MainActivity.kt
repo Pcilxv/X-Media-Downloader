@@ -1,6 +1,7 @@
 package cn.xinyu.xmedia
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -13,14 +14,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.*
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
-import cn.xinyu.xmedia.core.LoginRequired
 import cn.xinyu.xmedia.core.MediaItem
 import cn.xinyu.xmedia.core.PostLinks
-import cn.xinyu.xmedia.core.ResolvedPost
 import cn.xinyu.xmedia.core.XSession
-import cn.xinyu.xmedia.core.WebTweetCapture
 import cn.xinyu.xmedia.download.DownloadService
+import cn.xinyu.xmedia.download.DownloadState
 import cn.xinyu.xmedia.download.FrameCapture
+import cn.xinyu.xmedia.download.SelectionRequest
+import cn.xinyu.xmedia.download.TaskState
 import cn.xinyu.xmedia.data.HistoryEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -30,11 +31,9 @@ import java.security.MessageDigest
 class MainActivity : ComponentActivity() {
     var input by mutableStateOf("")
         private set
-    var loading by mutableStateOf(false)
-        private set
     var message by mutableStateOf("")
         private set
-    var selection by mutableStateOf<ResolvedPost?>(null)
+    var confirmation by mutableStateOf<String?>(null)
         private set
     var accountStatusVisible by mutableStateOf(false)
         private set
@@ -42,24 +41,33 @@ class MainActivity : ComponentActivity() {
         private set
     var showDownloadPageRequest by mutableIntStateOf(0)
         private set
-    private var pendingLink: String? = null
-    private var pendingItems: List<MediaItem>? = null
+    private var pendingLoginLink: String? = null
     private var clipboardCheckPending = false
     private var skipClipboardOnNextResume = false
     private val login = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val link = pendingLoginLink
+        pendingLoginLink = null
         if (result.resultCode == RESULT_OK) {
-            message = "登录信息已保存在手机，可以开始下载。"
-            pendingLink?.let { resolve(it) }
-        }
-        else if (pendingLink != null) message = "登录尚未完成，下载没有开始。"
+            if (link != null) startDownload(link) else message = "登录信息已保存在手机。"
+        } else if (link != null) message = "登录尚未完成，可稍后继续下载。"
     }
-    private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-        pendingItems?.let { startServiceFor(it) }; pendingItems = null
+    private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        if (!allowed) message = "下载仍可继续。启用通知后，可以在其他应用中查看进度。"
     }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        input = savedInstanceState?.getString("input").orEmpty()
+        confirmation = savedInstanceState?.getString("confirmation")
+        pendingLoginLink = savedInstanceState?.getString("pendingLogin")
         setContent { AppUi(this, application as XMediaApp) }
-        handleIntent(intent)
+        if (savedInstanceState == null) handleIntent(intent)
+    }
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("input", input)
+        outState.putString("confirmation", confirmation)
+        outState.putString("pendingLogin", pendingLoginLink)
+        super.onSaveInstanceState(outState)
     }
     override fun onResume() {
         super.onResume()
@@ -73,20 +81,25 @@ class MainActivity : ComponentActivity() {
     }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); handleIntent(intent) }
     private fun handleIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
-            // A share already identifies the intended post; do not also launch the clipboard item.
+        if (intent?.action == DownloadService.OPEN) {
             skipClipboardOnNextResume = true
             clipboardCheckPending = false
+            showDownloadPageRequest++
+            return
+        }
+        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            skipClipboardOnNextResume = true
+            clipboardCheckPending = false
+            confirmation = null
             val text = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
-            if (text.isNotBlank()) { input = text; resolve(text) }
+            if (text.isNotBlank()) resolve(text)
         }
     }
     private fun inspectClipboardIfReady() {
-        if (!clipboardCheckPending || !hasWindowFocus() || loading || selection != null || pendingItems != null || accountStatusVisible) return
+        if (!clipboardCheckPending || !hasWindowFocus() || accountStatusVisible || pendingLoginLink != null) return
         clipboardCheckPending = false
         val clip = getSystemService(ClipboardManager::class.java).primaryClip ?: return
         if (clip.itemCount == 0) return
-        // Only inspect text; never coerce a clipboard URI or upload unrelated content.
         val text = clip.getItemAt(0).text?.toString() ?: return
         val link = PostLinks.clipboardPost(text) ?: return
         val identity = "${clip.description.timestamp}|${PostLinks.postId(link)}"
@@ -95,44 +108,76 @@ class MainActivity : ComponentActivity() {
         if (prefs.getString("last_processed", null) == fingerprint) return
         prefs.edit().putString("last_processed", fingerprint).apply()
         input = link
+        message = ""
+        showDownloadPageRequest++
+        confirmation = PostLinks.postUrl(link)
+    }
+    fun dismissConfirmation() { confirmation = null }
+    fun confirmDownload() {
+        val link = confirmation ?: return
+        confirmation = null
         resolve(link)
     }
-    fun updateInput(value: String) { input = value }
+    fun updateInput(value: String) { input = value; message = "" }
     fun openAccount() {
         if (XSession.hasSavedCookies()) accountStatusVisible = true else launchLogin()
     }
     fun dismissAccountStatus() { accountStatusVisible = false; inspectClipboardIfReady() }
-    fun launchLogin() { accountStatusVisible = false; skipClipboardOnNextResume = true; login.launch(Intent(this, LoginActivity::class.java)) }
+    fun launchLogin() {
+        accountStatusVisible = false
+        skipClipboardOnNextResume = true
+        login.launch(Intent(this, LoginActivity::class.java))
+    }
+    fun loginAndResume(link: String) {
+        input = link
+        pendingLoginLink = link
+        launchLogin()
+    }
     fun resolve(value: String = input) {
-        if (loading) { message = "正在解析另一个帖子，请稍候。"; return }
-        val link = try { PostLinks.extract(value) } catch (e: Exception) { message = e.message.orEmpty(); return }
+        val link = try { PostLinks.postUrl(value) } catch (e: IllegalArgumentException) {
+            message = e.message.orEmpty()
+            return
+        }
+        input = link
         showDownloadPageRequest++
-        pendingLink = link; loading = true; message = "正在解析帖子…"
-        lifecycleScope.launch {
-            try {
-                val post = (application as XMediaApp).resolver.resolve(link) { postId ->
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { message = "正在通过 X 网页解析帖子…" }
-                    WebTweetCapture.capture(this@MainActivity, postId)
-                }
-                pendingLink = null; message = ""
-                if (post.items.size == 1) queue(post.items) else selection = post
-            } catch (e: LoginRequired) { message = e.message.orEmpty(); launchLogin() }
-            catch (e: Exception) { message = e.message ?: "解析失败，请检查网络或稍后重试。" }
-            finally { loading = false; inspectClipboardIfReady() }
+        if (!XSession.hasSavedCookies()) loginAndResume(link) else startDownload(link)
+    }
+
+    fun dismissSelection(request: SelectionRequest) {
+        DownloadState.dismissSelection(request.post.postId)
+        if (DownloadState.selections.value.isEmpty()) {
+            getSystemService(NotificationManager::class.java).cancel(DownloadService.RESULT_ID)
+            val previous = DownloadState.state.value
+            if (!previous.running && previous.link == request.link && !previous.error && !previous.needsLogin)
+                DownloadState.state.compareAndSet(previous, TaskState())
         }
     }
-    fun dismissSelection() { selection = null; inspectClipboardIfReady() }
-    fun queue(items: List<MediaItem>) {
-        if (items.isEmpty()) { message = "请先选择要下载的媒体。"; return }
-        selection = null
-        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            pendingItems = items; notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-        } else startServiceFor(items)
+    fun queue(request: SelectionRequest, items: List<MediaItem>) {
+        if (items.isEmpty()) return
+        if (startDownload(request.link, items)) dismissSelection(request)
     }
-    private fun startServiceFor(items: List<MediaItem>) {
-        val data = JSONArray(items.map { it.toJson() }).toString()
-        ContextCompat.startForegroundService(this, Intent(this, DownloadService::class.java).putExtra(DownloadService.ITEMS, data))
-        message = "已加入下载队列。"
+
+    private fun startDownload(link: String, items: List<MediaItem> = emptyList()): Boolean {
+        val intent = Intent(this, DownloadService::class.java).putExtra(DownloadService.LINK, link)
+        if (items.isNotEmpty()) intent.putExtra(DownloadService.ITEMS, JSONArray(items.map { it.toJson() }).toString())
+        try {
+            ContextCompat.startForegroundService(this, intent)
+        } catch (_: RuntimeException) {
+            message = "无法启动后台下载，请回到应用后重试。"
+            return false
+        }
+        message = ""
+        showDownloadPageRequest++
+        // Android does not require notification permission to start a user-initiated service.
+        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            val prefs = getSharedPreferences("notifications", MODE_PRIVATE)
+            if (!prefs.getBoolean("asked", false)) {
+                prefs.edit().putBoolean("asked", true).apply()
+                skipClipboardOnNextResume = true
+                notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else message = "已关闭通知，回到首页可查看下载进度。"
+        }
+        return true
     }
     fun cancelDownload() { startService(Intent(this, DownloadService::class.java).setAction(DownloadService.CANCEL)) }
     fun captureFrame(entry: HistoryEntry, positionMs: Long) {
